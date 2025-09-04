@@ -50,6 +50,11 @@ def invite_email(org: str, email: str, team_slug: str | None) -> InviteResult:
     # Use the correct GitHub API endpoint for organization invitations
     r = requests.post(f"{GITHUB_API}/orgs/{org}/invitations", json=data, headers=headers)
     
+    # Debug logging
+    print(f"DEBUG: Inviting {email} to {org} - Status: {r.status_code}")
+    if r.status_code != 201:
+        print(f"DEBUG: Response: {r.text[:500]}")
+    
     if r.status_code in (201, 204):
         return InviteResult(email=email, status="invited", message="Invitation sent")
     elif r.status_code == 403:
@@ -70,12 +75,34 @@ def invite_email(org: str, email: str, team_slug: str | None) -> InviteResult:
             # Check for common GitHub org limits
             full_response = r.json()
             error_msg = full_response.get('message', '')
+            
+            # Log full error for debugging
+            print(f"DEBUG: Full 422 error for {email}: {full_response}")
+            
             if 'quota' in error_msg.lower() or 'limit' in error_msg.lower():
                 return InviteResult(email=email, status="failed", message="GitHub invitation quota/limit reached")
             
-        except:
+            # Check for specific GitHub organization limits
+            if 'errors' in full_response:
+                for error in full_response['errors']:
+                    error_code = error.get('code', '')
+                    error_field = error.get('field', '')
+                    error_message = error.get('message', '')
+                    
+                    if error_code == 'unprocessable':
+                        if 'invitation rate limit' in error_message.lower():
+                            return InviteResult(email=email, status="failed", message="GitHub invitation rate limit exceeded - wait before retrying")
+                        else:
+                            return InviteResult(email=email, status="failed", message=f"Invalid email or org settings: {error_message}")
+                    elif 'invitation' in error_message.lower() and 'limit' in error_message.lower():
+                        return InviteResult(email=email, status="failed", message="Organization invitation limit reached")
+                    elif 'rate' in error_message.lower():
+                        return InviteResult(email=email, status="failed", message="Rate limit exceeded")
+            
+        except Exception as e:
+            print(f"DEBUG: Error parsing 422 response: {e}")
             pass
-        return InviteResult(email=email, status="failed", message=f"Validation error: {r.text[:200]}")
+        return InviteResult(email=email, status="failed", message=f"Validation error: {r.text[:500]}")
     elif r.status_code == 404:
         return InviteResult(email=email, status="failed", message="Organization not found or not accessible")
     else:
@@ -114,10 +141,18 @@ def worker(job_id: str):
             
         # Adaptive delay: increase delay if hitting failures (likely rate limits)
         if consecutive_failures > 5:
-            delay = min(base_delay * (2 ** (consecutive_failures - 5)), 30.0)  # max 30s
+            delay = min(base_delay * (2 ** (consecutive_failures - 5)), 60.0)  # max 60s
             time.sleep(delay)
+        elif 'invitation rate limit' in res.message.lower():
+            # Hit GitHub's invitation rate limit - wait longer
+            time.sleep(30.0)  # Wait 30 seconds for invitation rate limit
         else:
             time.sleep(base_delay)
+            
+        # Stop processing if we hit invitation rate limits specifically
+        if 'invitation rate limit' in res.message.lower():
+            job.error = "Hit GitHub invitation rate limit - try again later (limits reset hourly)"
+            break
             
         # Stop processing if we hit too many consecutive failures (likely quota exceeded)
         if consecutive_failures > 10:
@@ -129,6 +164,88 @@ def worker(job_id: str):
 @app.route('/', methods=['GET'])
 def index():
     return render_template('index.html')
+
+@app.route('/debug')
+def debug_page():
+    return '''
+    <html>
+    <head><title>Debug GitHub API</title></head>
+    <body>
+        <h2>Debug GitHub Invitation API</h2>
+        <form action="/debug-invite" method="post">
+            <p>Organization: <input name="org" value="DataraFlow" required></p>
+            <p>Email: <input name="email" value="test@example.com" required></p>
+            <p><button type="submit">Test Invite</button></p>
+        </form>
+        
+        <h3>Test Token</h3>
+        <p><a href="/test-token">Check Token Permissions</a></p>
+    </body>
+    </html>
+    '''
+
+@app.route('/test-token')
+def test_token():
+    """Test endpoint to verify token permissions"""
+    try:
+        token = get_token()
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+        
+        # Test user info
+        user_r = requests.get(f"{GITHUB_API}/user", headers=headers)
+        if user_r.status_code != 200:
+            return jsonify({"error": f"Token invalid: {user_r.status_code}"}), 400
+            
+        user_info = user_r.json()
+        
+        # Test org access (use first org from upload form)
+        return jsonify({
+            "user": user_info.get('login'),
+            "token_scopes": user_r.headers.get('X-OAuth-Scopes', 'Not available'),
+            "rate_limit_remaining": user_r.headers.get('X-RateLimit-Remaining'),
+            "message": "Token appears valid. Test with specific org in main form."
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/test-invite', methods=['POST'])
+def test_invite():
+    """Test a single invitation to debug issues"""
+    org = request.form.get('org', '').strip()
+    email = request.form.get('email', '').strip()
+    
+    if not org or not email:
+        return jsonify({"error": "Both org and email required"}), 400
+        
+    try:
+        result = invite_email(org, email, None)
+        return jsonify(result.__dict__)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/debug-invite', methods=['POST'])
+def debug_invite():
+    """Debug endpoint to see full GitHub API response"""
+    org = request.form.get('org', '').strip()
+    email = request.form.get('email', '').strip()
+    
+    if not org or not email:
+        return jsonify({"error": "Both org and email required"}), 400
+        
+    try:
+        headers = {"Authorization": f"Bearer {get_token()}", "Accept": "application/vnd.github+json"}
+        data = {"email": email, "role": "direct_member"}
+        
+        r = requests.post(f"{GITHUB_API}/orgs/{org}/invitations", json=data, headers=headers)
+        
+        return jsonify({
+            "status_code": r.status_code,
+            "headers": dict(r.headers),
+            "response": r.text,
+            "request_data": data
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 @app.route('/upload', methods=['POST'])
 def upload():
